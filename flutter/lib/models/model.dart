@@ -2038,7 +2038,7 @@ class ImageModel with ChangeNotifier {
     // is exactly the fit scale; upstream divides it by 1.5, which is what lets
     // the remote image shrink to two thirds of fit with dead space around it.
     // CanvasModel.updateScale() clamps every pinch to this value.
-    return min(xscale, yscale);
+    return min(xscale, yscale) * parent.target!.canvasModel.mobileImageDivisor;
   }
 
   updateUserTextureRender() {
@@ -2745,6 +2745,18 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
+  // FORK: the mobile ImagePaint draws a Linux peer's frame divided by its
+  // display scale (a Wayland host with scaled monitors sends physical pixels
+  // and a logical rect). Everything that measures the drawn image has to
+  // divide the same way, or the zoom floor lands at fit / scale and the offset
+  // clamp believes the image is `scale` times wider than it is.
+  double get mobileImageDivisor {
+    final ffiModel = parent.target?.ffiModel;
+    if (ffiModel == null || !ffiModel.isPeerLinux) return 1.0;
+    final displays = ffiModel.pi.getCurDisplays();
+    return displays.isEmpty ? 1.0 : displays[0].scale;
+  }
+
   // FORK: keep the remote image inside the viewport on mobile.
   //
   // panX/panY and updateScale all write _x/_y with no bounds at all, so the
@@ -2752,17 +2764,38 @@ class CanvasModel with ChangeNotifier {
   // scale floor stops zoom-out at fit, an axis that already fits has nowhere
   // legitimate to pan, so pin it centred; an axis larger than the viewport pans
   // freely but cannot be pulled past its own edges.
-  void _clampMobileOffset() {
+  //
+  // The viewport is measured here, not read from _size: _size is only refreshed
+  // by updateViewStyle() and the soft-keyboard timers, and the one on keyboard
+  // close fires while the keyboard is still sliding away, so _size keeps part
+  // of the keyboard's height until the next rotation. It also misses the
+  // key-help bar growing or shrinking. ImageModel.minScale measures the same
+  // way, so the scale floor and this clamp always agree.
+  void _clampMobileOffset({bool softKeyboardGone = false}) {
     if (!isMobile) return;
+    var size = getSize();
     // Size from the decoded frame, not the display rect: ImageModel.minScale
     // and the mobile ImagePaint both measure the drawn image that way, and the
     // clamp has to agree with what is actually painted.
     final image = parent.target?.imageModel.image;
-    final imageWidth =
-        (image?.width.toDouble() ?? getDisplayWidth().toDouble()) * _scale;
-    final imageHeight =
-        (image?.height.toDouble() ?? getDisplayHeight().toDouble()) * _scale;
-    if (imageWidth <= 0 || imageHeight <= 0) return;
+    final fullWidth = image == null
+        ? getDisplayWidth().toDouble()
+        : image.width / mobileImageDivisor;
+    final fullHeight = image == null
+        ? getDisplayHeight().toDouble()
+        : image.height / mobileImageDivisor;
+    if (fullWidth <= 0 || fullHeight <= 0) return;
+    if (softKeyboardGone) {
+      // The keyboard is on its way out but may still be counted in the insets.
+      // Fit the viewport it leaves behind, and lift a scale that was only
+      // legal in the shorter viewport back up to this one's floor.
+      size = Size(size.width,
+          size.height + MediaQueryData.fromView(_view).viewInsets.bottom);
+      final fitScale = min(size.width / fullWidth, size.height / fullHeight);
+      if (_scale < fitScale) _scale = fitScale;
+    }
+    final imageWidth = fullWidth * _scale;
+    final imageHeight = fullHeight * _scale;
     if (imageWidth <= size.width) {
       _x = (size.width - imageWidth) / 2;
     } else {
@@ -2823,7 +2856,10 @@ class CanvasModel with ChangeNotifier {
     if (!cx.isFinite || !cy.isFinite) return null;
     final sx = _x + cx * scale;
     final sy = _y + adjust + cy * scale;
-    if (sx < 0 || sx > size.width || sy < 0 || sy > size.height) return null;
+    // The canvas starts `adjust` below the top (under the key-help bar).
+    final size = getSize();
+    if (sx < 0 || sx > size.width) return null;
+    if (sy < adjust || sy > adjust + size.height) return null;
     return Offset(sx, sy);
   }
 
@@ -2942,6 +2978,18 @@ class CanvasModel with ChangeNotifier {
     final targetOffset = _offsetBeforeMobileSoftKeyboard;
     final targetScale = _scaleBeforeMobileSoftKeyboard;
     if (targetOffset == null || targetScale == null) {
+      return;
+    }
+    // FORK: a pinch or pan made while the keyboard was up is the view the user
+    // chose, so keep it and only re-fit it to the taller viewport. Restoring
+    // the pre-keyboard view here would silently undo it.
+    if (isMobileCanvasChanged) {
+      _offsetBeforeMobileSoftKeyboard = null;
+      _scaleBeforeMobileSoftKeyboard = null;
+      _timerMobileRestoreCanvasOffset = Timer(Duration(milliseconds: 100), () {
+        _clampMobileOffset(softKeyboardGone: true);
+        notifyListeners();
+      });
       return;
     }
     _timerMobileRestoreCanvasOffset = Timer(Duration(milliseconds: 100), () {
