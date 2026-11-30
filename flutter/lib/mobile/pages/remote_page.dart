@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -71,12 +72,14 @@ class RemotePage extends StatefulWidget {
   RemotePage(
       {Key? key,
       required this.id,
+      this.loginMethod = '',
       this.password,
       this.isSharedPassword,
       this.forceRelay})
       : super(key: key);
 
   final String id;
+  final String loginMethod;
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
@@ -124,6 +127,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
       widget.id,
+      loginMethod: widget.loginMethod,
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
@@ -505,17 +509,152 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+  // FORK: on iOS the toolbar floats over the canvas instead of being the
+  // Scaffold's bottomNavigationBar. A bottom bar takes layout space, so every
+  // expand/collapse shrank the body, re-fit the canvas and made the remote
+  // image jump by half the bar height. Floating it holds the viewport still,
+  // and is what lets the canvas keep the full width (see the SafeArea in
+  // build()) instead of leaving the iPhone Duo's side inset black.
+  bool get _useFloatingToolbar => isIOS;
+
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
       : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
+          ? (_useFloatingToolbar ? _floatingToolbar() : getBottomAppBar())
           : Offstage());
+
+  // Dark glass rather than a solid accent bar: it sits on top of the remote
+  // image, so it has to read over both light and dark desktops.
+  Widget _floatingToolbar() => Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+            child: Material(
+              color: Colors.black.withOpacity(0.4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: _floatingToolbarButtons(),
+              ),
+            ),
+          ),
+        ),
+      );
+
+  // The collapsed control, in the same dark glass as the bar it reopens.
+  // Reachable only while the toolbar is hidden or the gesture help is up, so
+  // it has no keyboard case -- the toolbar's own button handles that.
+  Widget _floatingCollapsedButton() => ClipOval(
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+          child: Material(
+            color: Colors.black.withOpacity(0.4),
+            child: InkWell(
+              onTap: () => setState(() {
+                if (_showGestureHelp) {
+                  _showGestureHelp = false;
+                } else {
+                  _showBar = !_showBar;
+                }
+              }),
+              child: SizedBox(
+                width: 52,
+                height: 52,
+                child: Icon(
+                  _showGestureHelp ? Icons.expand_more : Icons.expand_less,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+  // Only the controls that are wanted at a thumb's reach; everything the bottom
+  // bar carries beyond these moves into the overflow menu, see
+  // _floatingOverflowMenus().
+  Widget _floatingToolbarButtons() {
+    final ffiModel = Provider.of<FfiModel>(context);
+    final keyboardIsVisible =
+        keyboardVisibilityController.isVisible && _showEdit;
+    return Row(
+      mainAxisSize: MainAxisSize.max,
+      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+      children: <Widget>[
+        IconButton(
+          color: Colors.white,
+          icon: Icon(Icons.clear),
+          onPressed: () => clientClose(sessionId, gFFI),
+        ),
+        if (!ffiModel.viewOnly && ffiModel.keyboard)
+          IconButton(
+            color: Colors.white,
+            icon: Icon(keyboardIsVisible ? Icons.keyboard_hide : Icons.keyboard),
+            onPressed: keyboardIsVisible ? _hideSoftKeyboard : openKeyboard,
+          ),
+        IconButton(
+          color: Colors.white,
+          icon: Icon(Icons.more_vert),
+          onPressed: () {
+            setState(() => _showEdit = false);
+            showActions(widget.id);
+          },
+        ),
+        Obx(() => IconButton(
+              color: Colors.white,
+              icon: Icon(Icons.expand_more),
+              onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
+                  ? null
+                  : () {
+                      setState(() => _showBar = !_showBar);
+                    },
+            )),
+      ],
+    );
+  }
+
+  void _hideSoftKeyboard() {
+    setState(() {
+      _showEdit = false;
+      gFFI.invokeMethod("enable_soft_keyboard", false);
+      _mobileFocusNode.unfocus();
+      _physicalFocusNode.requestFocus();
+    });
+  }
+
+  // The controls the floating toolbar drops, so nothing becomes unreachable.
+  // All three keys already exist in src/lang.
+  List<TTextMenu> _floatingOverflowMenus() {
+    final ffiModel = gFFI.ffiModel;
+    return [
+      TTextMenu(
+        child: Text(translate('Display Settings')),
+        onPressed: () => showOptions(context, widget.id, gFFI.dialogManager),
+      ),
+      if (!ffiModel.viewOnly && ffiModel.keyboard)
+        TTextMenu(
+          child: Text(translate('Touch mode')),
+          onPressed: () => setState(() => _showGestureHelp = !_showGestureHelp),
+        ),
+      if (!isWeb)
+        TTextMenu(
+          child: Text(translate('Chat')),
+          onPressed: () => onPressedTextChat(widget.id),
+        ),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    // FORK: the floating toolbar dismisses the keyboard from its own keyboard
+    // button, so the action button would only duplicate it -- same chevron,
+    // floating directly above the bar.
+    final showActionButton = _useFloatingToolbar
+        ? (!_showBar || _showGestureHelp)
+        : (!_showBar || keyboardIsVisible || _showGestureHelp);
 
     return WillPopScope(
       onWillPop: () async {
@@ -529,7 +668,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               : null,
           floatingActionButton: !showActionButton
               ? null
-              : FloatingActionButton(
+              : _useFloatingToolbar
+                  ? _floatingCollapsedButton()
+                  : FloatingActionButton(
                   mini: !keyboardIsVisible,
                   child: Icon(
                     (keyboardIsVisible || _showGestureHelp)
@@ -562,14 +703,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           gFFI.ffiModel.tryShowAndroidActionsOverlay();
                           return Offstage();
                         }(),
-                  _bottomWidget(),
+                  _useFloatingToolbar ? Offstage() : _bottomWidget(),
                   gFFI.ffiModel.pi.isSet.isFalse
                       ? emptyOverlay(MyTheme.canvasColor)
                       : Offstage(),
                 ],
               )),
-          body: Obx(
-            () => getRawPointerAndKeyBody(Overlay(
+          // StackFit.expand so the body keeps the tight constraints the
+          // Scaffold used to hand it directly; the canvas sizes itself from
+          // them and would otherwise shrink-wrap.
+          body: Stack(fit: StackFit.expand, children: [
+            Obx(
+              () => getRawPointerAndKeyBody(Overlay(
               initialEntries: [
                 OverlayEntry(builder: (context) {
                   return Container(
@@ -577,6 +722,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     child: isWebDesktop
                         ? getBodyForDesktopWithListener()
                         : SafeArea(
+                            // FORK: the canvas spans the horizontal insets.
+                            // CanvasModel.getSize() already scales the image to
+                            // the whole view, so insetting the widget left the
+                            // image sized for a viewport wider than it got --
+                            // 18% wider on the iPhone Duo's main display, which
+                            // is the black bar down its side. The controls float
+                            // clear of the insets, so nothing lands under them.
+                            left: !_useFloatingToolbar,
+                            right: !_useFloatingToolbar,
                             child: OrientationBuilder(builder: (ctx, _) {
                               // FORK: take the orientation from the screen, not
                               // from this subtree's constraints.
@@ -621,8 +775,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   );
                 })
               ],
-            )),
-          )),
+              )),
+            ),
+            if (_useFloatingToolbar)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: SafeArea(child: _bottomWidget()),
+              ),
+          ])),
     );
   }
 
@@ -868,7 +1030,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final size = MediaQuery.of(context).size;
     final x = 120.0;
     final y = size.height;
-    final mobileActionMenus = _getMobileActionMenus();
+    final mobileActionMenus = [
+      if (_useFloatingToolbar) ..._floatingOverflowMenus(),
+      ..._getMobileActionMenus(),
+    ];
     final menus = toolbarControls(context, id, gFFI);
 
     final List<PopupMenuEntry<int>> more = [
